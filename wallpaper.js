@@ -128,14 +128,24 @@
   let atlasCanvas = document.createElement('canvas');
   let atlasSlotCss = 16;
   let atlasSlotPx = 16;
+  let atlasZoomTier = 1;
 
-  function rebuildGlyphAtlas(baseFontPx, pixelRatio) {
-    atlasSlotPx = Math.max(8, Math.ceil(baseFontPx * 1.9 * pixelRatio));
-    atlasSlotCss = atlasSlotPx / pixelRatio;
+  function getZoomTier(zoom) {
+    if (zoom <= 1.15) return 1;
+    if (zoom <= 2.25) return 2;
+    if (zoom <= 3.5) return 3;
+    return 4;
+  }
+
+  function rebuildGlyphAtlas(baseFontPx, pixelRatio, zoomTier) {
+    atlasZoomTier = zoomTier;
+    const effectiveRatio = pixelRatio * zoomTier;
+    atlasSlotPx = Math.max(8, Math.ceil(baseFontPx * 1.9 * effectiveRatio));
+    atlasSlotCss = atlasSlotPx / effectiveRatio;
     atlasCanvas.width = ATLAS_CHARS.length * atlasSlotPx;
     atlasCanvas.height = 3 * atlasSlotPx;
     const actx = atlasCanvas.getContext('2d');
-    actx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+    actx.setTransform(effectiveRatio, 0, 0, effectiveRatio, 0, 0);
     actx.clearRect(0, 0, ATLAS_CHARS.length * atlasSlotCss, 3 * atlasSlotCss);
     actx.fillStyle = '#ffffff';
     actx.textAlign = 'center';
@@ -197,6 +207,17 @@
       });
     }
   }
+
+  // Camera zoom & pan state (initialized before computeLayout).
+  const MIN_ZOOM = 0.55;
+  const MAX_ZOOM = 6.0;
+  let camZoom = 1.0;
+  let camPanX = 0;
+  let camPanY = 0;
+  let targetZoom = 1.0;
+  let targetPanX = 0;
+  let targetPanY = 0;
+  let animatingCamera = false;
 
   let vw = 0;
   let vh = 0;
@@ -271,7 +292,7 @@
     const eyeMidY = pOriginY + (EYES.left.cy + EYES.right.cy) * 0.5 * cellSize;
 
     const fontSize = Math.max(2.3, cellSize * 1.14);
-    rebuildGlyphAtlas(fontSize, dpr);
+    rebuildGlyphAtlas(fontSize, dpr, getZoomTier(camZoom));
 
     layout = {
       isWide,
@@ -297,6 +318,52 @@
     window.visualViewport.addEventListener('resize', computeLayout);
   }
   computeLayout();
+
+  const activePointers = new Map();
+  let prevPinchDist = 0;
+  let prevPinchMidX = 0;
+  let prevPinchMidY = 0;
+  let lastTapTime = 0;
+  let lastTapX = 0;
+  let lastTapY = 0;
+
+  function clampCamera(z, px, py) {
+    const clampedZ = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z));
+    if (clampedZ <= 1.02) {
+      return { z: clampedZ, px: 0, py: 0 };
+    }
+    const maxPanX = vw * 0.5 * (clampedZ - 0.85);
+    const maxPanY = vh * 0.5 * (clampedZ - 0.85);
+    return {
+      z: clampedZ,
+      px: Math.max(-maxPanX, Math.min(maxPanX, px)),
+      py: Math.max(-maxPanY, Math.min(maxPanY, py)),
+    };
+  }
+
+  function screenToWorld(sx, sy) {
+    return {
+      x: (sx - vw * 0.5 - camPanX) / camZoom + vw * 0.5,
+      y: (sy - vh * 0.5 - camPanY) / camZoom + vh * 0.5,
+    };
+  }
+
+  function zoomAroundPoint(nextZoom, anchorX, anchorY, nextAnchorX, nextAnchorY) {
+    const worldPt = screenToWorld(anchorX, anchorY);
+    const clampedZ = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
+    const rawPanX = nextAnchorX - vw * 0.5 - (worldPt.x - vw * 0.5) * clampedZ;
+    const rawPanY = nextAnchorY - vh * 0.5 - (worldPt.y - vh * 0.5) * clampedZ;
+    const res = clampCamera(clampedZ, rawPanX, rawPanY);
+    camZoom = res.z;
+    camPanX = res.px;
+    camPanY = res.py;
+    animatingCamera = false;
+
+    const neededTier = getZoomTier(camZoom);
+    if (layout && neededTier !== atlasZoomTier) {
+      rebuildGlyphAtlas(layout.fontSize, dpr, neededTier);
+    }
+  }
 
   // Interactive pointer + spring gaze + organic blink state.
   const pointer = {
@@ -326,12 +393,13 @@
   }
 
   function handlePointerUpdate(clientX, clientY) {
-    const dx = clientX - pointer.x;
-    const dy = clientY - pointer.y;
+    const world = screenToWorld(clientX, clientY);
+    const dx = world.x - pointer.x;
+    const dy = world.y - pointer.y;
     pointer.vx = dx;
     pointer.vy = dy;
-    pointer.x = clientX;
-    pointer.y = clientY;
+    pointer.x = world.x;
+    pointer.y = world.y;
     pointer.active = true;
     pointer.lastMoveAt = performance.now() * 0.001;
 
@@ -354,22 +422,110 @@
     }
   }
 
-  window.addEventListener('pointermove', (e) => {
+  function getPinchMetrics() {
+    const pts = Array.from(activePointers.values());
+    const dx = pts[1].x - pts[0].x;
+    const dy = pts[1].y - pts[0].y;
+    return {
+      dist: Math.hypot(dx, dy),
+      midX: (pts[0].x + pts[1].x) * 0.5,
+      midY: (pts[0].y + pts[1].y) * 0.5,
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (canvas.setPointerCapture) {
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    }
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.size === 2) {
+      const m = getPinchMetrics();
+      prevPinchDist = Math.max(10, m.dist);
+      prevPinchMidX = m.midX;
+      prevPinchMidY = m.midY;
+      return;
+    }
+
+    if (activePointers.size === 1) {
+      const nowMs = performance.now();
+      if (nowMs - lastTapTime < 280 && Math.hypot(e.clientX - lastTapX, e.clientY - lastTapY) < 34) {
+        // Double-tap / double-click resets zoom cleanly back to 1.0x centered.
+        targetZoom = 1.0;
+        targetPanX = 0;
+        targetPanY = 0;
+        animatingCamera = true;
+        lastTapTime = 0;
+      } else {
+        lastTapTime = nowMs;
+        lastTapX = e.clientX;
+        lastTapY = e.clientY;
+      }
+      handlePointerUpdate(e.clientX, e.clientY);
+      triggerBlink();
+    }
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (activePointers.has(e.pointerId)) {
+      const prev = activePointers.get(e.pointerId);
+      const moveDx = e.clientX - prev.x;
+      const moveDy = e.clientY - prev.y;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (activePointers.size >= 2) {
+        const m = getPinchMetrics();
+        if (prevPinchDist > 8) {
+          const scaleFactor = m.dist / prevPinchDist;
+          zoomAroundPoint(camZoom * scaleFactor, prevPinchMidX, prevPinchMidY, m.midX, m.midY);
+        }
+        prevPinchDist = Math.max(10, m.dist);
+        prevPinchMidX = m.midX;
+        prevPinchMidY = m.midY;
+        return;
+      }
+
+      if (activePointers.size === 1 && camZoom > 1.06) {
+        // When zoomed in on mobile/touch, 1-finger drag pans smoothly across the zoomed portrait.
+        const res = clampCamera(camZoom, camPanX + moveDx, camPanY + moveDy);
+        camPanX = res.px;
+        camPanY = res.py;
+      }
+    }
     handlePointerUpdate(e.clientX, e.clientY);
   });
 
-  window.addEventListener('pointerleave', () => {
-    pointer.active = false;
+  function releasePointer(e) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size === 2) {
+      const m = getPinchMetrics();
+      prevPinchDist = Math.max(10, m.dist);
+      prevPinchMidX = m.midX;
+      prevPinchMidY = m.midY;
+    } else if (activePointers.size === 0 && e.pointerType !== 'mouse') {
+      pointer.active = false;
+    }
+  }
+
+  canvas.addEventListener('pointerup', releasePointer);
+  canvas.addEventListener('pointercancel', releasePointer);
+  canvas.addEventListener('pointerleave', (e) => {
+    if (e.pointerType === 'mouse') {
+      pointer.active = false;
+    }
   });
 
-  window.addEventListener('pointerdown', (e) => {
-    handlePointerUpdate(e.clientX, e.clientY);
-    triggerBlink();
-  });
-
-  window.addEventListener('pointercancel', () => {
-    pointer.active = false;
-  });
+  canvas.addEventListener(
+    'wheel',
+    (e) => {
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0018);
+      zoomAroundPoint(camZoom * factor, e.clientX, e.clientY, e.clientX, e.clientY);
+    },
+    { passive: false }
+  );
 
   function evaluateEyeCell(eye, c, r, ell, gX, gY, openFactor) {
     // Upper & lower eyelid vertical clipping when blinking.
@@ -661,6 +817,29 @@
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, vw, vh);
 
+    // Smooth camera reset easing on double-tap/double-click.
+    if (animatingCamera) {
+      const camEase = 1.0 - Math.exp(-dt * 12.0);
+      camZoom += (targetZoom - camZoom) * camEase;
+      camPanX += (targetPanX - camPanX) * camEase;
+      camPanY += (targetPanY - camPanY) * camEase;
+      if (Math.abs(targetZoom - camZoom) < 0.004 && Math.abs(camPanX) < 0.5 && Math.abs(camPanY) < 0.5) {
+        camZoom = targetZoom;
+        camPanX = targetPanX;
+        camPanY = targetPanY;
+        animatingCamera = false;
+      }
+      const neededTier = getZoomTier(camZoom);
+      if (neededTier !== atlasZoomTier) {
+        rebuildGlyphAtlas(layout.fontSize, dpr, neededTier);
+      }
+    }
+
+    ctx.save();
+    ctx.translate(vw * 0.5 + camPanX, vh * 0.5 + camPanY);
+    ctx.scale(camZoom, camZoom);
+    ctx.translate(-vw * 0.5, -vh * 0.5);
+
     // Subtle floating monochrome Nidhi dust motes in background.
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -834,6 +1013,7 @@
       }
     }
     ctx.globalAlpha = 1.0;
+    ctx.restore();
 
     requestAnimationFrame(render);
   }
