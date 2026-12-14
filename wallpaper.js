@@ -30,6 +30,24 @@
   const cellDelay = new Float32Array(totalCells);
   const cellDuration = new Float32Array(totalCells);
 
+  // Compute actual non-empty portrait silhouette bounds so mobile centering aligns the visible subject.
+  let activeMinCol = COLS - 1;
+  let activeMaxCol = 0;
+  let activeMinRow = ROWS - 1;
+  let activeMaxRow = 0;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (GRID[r * COLS + c] > 10) {
+        if (c < activeMinCol) activeMinCol = c;
+        if (c > activeMaxCol) activeMaxCol = c;
+        if (r < activeMinRow) activeMinRow = r;
+        if (r > activeMaxRow) activeMaxRow = r;
+      }
+    }
+  }
+  const activeCols = Math.max(1, activeMaxCol - activeMinCol + 1);
+  const activeRows = Math.max(1, activeMaxRow - activeMinRow + 1);
+
   const faceCenterCol = (EYES.left.cx + EYES.right.cx) * 0.5;
   const colDelay = new Float32Array(COLS);
 
@@ -140,6 +158,46 @@
       }
     }
   }
+  // Monochrome ASCII Birthday Cake specification (5 candles with waving original-color flames).
+  const CAKE_LINES = [
+    '          ||     ||     ||     ||     ||          ',
+    '          ||     ||     ||     ||     ||          ',
+    '        .-""-----""-----""-----""-----""-.        ',
+    '        |~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*|        ',
+    '        |  N  i  d  h  i  N  i  d  h  i  |        ',
+    '      .-+--------------------------------+-.      ',
+    '      |~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*|      ',
+    '      |  .:*~*:._.:*~*:._.:*~*:._.:*~*:.   |      ',
+    '      |    N  i  d  h  i  N  i  d  h  i    |      ',
+    '   .--+------------------------------------+--.   ',
+    '   |==========================================|   ',
+    '   `------------------------------------------\'   ',
+  ];
+  // True character-center column positions of the 5 `||` candles (indices 10-11, 17-18, 24-25, 31-32, 38-39).
+  const CANDLE_COLS = [11.0, 18.0, 25.0, 32.0, 39.0];
+
+  // Precompute per-character top-down falling timing for every ASCII character in the cake.
+  const cakeCells = [];
+  for (let row = 0; row < CAKE_LINES.length; row++) {
+    const line = CAKE_LINES[row];
+    for (let col = 0; col < line.length; col++) {
+      const ch = line[col];
+      if (ch === ' ') continue;
+      const h1 = hash2D(col + 300, row + 700);
+      const h2 = hash2D(col + 511, row + 217);
+      const rowWave = ((CAKE_LINES.length - row) / CAKE_LINES.length) * 0.38;
+      cakeCells.push({
+        row,
+        col,
+        ch,
+        startY: -(20 + h2 * 160 + (CAKE_LINES.length - row) * 6),
+        delay: hash2D(col, 41) * 0.32 + rowWave + h1 * 0.25,
+        duration: 1.05 + h2 * 0.45 + (row / CAKE_LINES.length) * 0.35,
+        seed: h1,
+      });
+    }
+  }
+
   let vw = 0;
   let vh = 0;
   let dpr = 1;
@@ -147,52 +205,68 @@
 
   function computeLayout() {
     dpr = Math.min(window.devicePixelRatio || 1, 3);
-    vw = window.innerWidth;
-    vh = window.innerHeight;
+    const vvp = window.visualViewport;
+    vw = Math.round(vvp ? vvp.width : (document.documentElement.clientWidth || window.innerWidth));
+    vh = Math.round(vvp ? vvp.height : (document.documentElement.clientHeight || window.innerHeight));
     canvas.width = Math.round(vw * dpr);
     canvas.height = Math.round(vh * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const isWide = vw >= vh * 1.15;
-    let pBoxW, pBoxH, pOriginX, pOriginY;
-    let stageLeft, stageRight, stageCenterX, stageWidth, stageTop, stageMaxH;
+    let cellSize, pBoxW, pBoxH, pOriginX, pOriginY;
+    let stageCenterX, stageWidth, stageTop, titleScale, cakeFontSize;
 
     if (isWide) {
-      // Desktop off-center framing matching the Reel: portrait on right, birthday cake & title on left.
-      const maxH = vh * 0.94;
-      const maxW = vw * 0.56;
-      const cellSize = Math.min(maxW / COLS, maxH / ROWS);
+      // Desktop off-center framing: birthday cake & title on left, active portrait silhouette on right.
+      const maxH = vh * 0.92;
+      const maxW = vw * 0.50;
+      cellSize = Math.min(maxW / activeCols, maxH / activeRows);
       pBoxW = cellSize * COLS;
       pBoxH = cellSize * ROWS;
-      pOriginX = vw - pBoxW - Math.max(vw * 0.03, 18);
-      pOriginY = (vh - pBoxH) * 0.5 + vh * 0.015;
+      const activeW = activeCols * cellSize;
+      const activeH = activeRows * cellSize;
+      const rightMargin = Math.max(vw * 0.04, 24);
+      pOriginX = vw - rightMargin - activeW - activeMinCol * cellSize;
+      pOriginY = (vh - activeH) * 0.5 - activeMinRow * cellSize;
 
-      stageLeft = Math.max(24, vw * 0.035);
-      stageRight = Math.max(stageLeft + 240, pOriginX - vw * 0.02);
+      const stageLeft = Math.max(24, vw * 0.035);
+      const portraitVisualLeft = pOriginX + activeMinCol * cellSize;
+      const stageRight = Math.max(stageLeft + 240, portraitVisualLeft - vw * 0.025);
       stageCenterX = (stageLeft + stageRight) * 0.5;
       stageWidth = stageRight - stageLeft;
-      stageTop = vh * 0.24;
-      stageMaxH = vh * 0.68;
+      const stageMaxH = vh * 0.68;
+      titleScale = Math.max(0.45, Math.min(1.18, Math.min(stageWidth / 420, stageMaxH / 340)));
+      const cakeMaxH = Math.max(90, stageMaxH - 134 * titleScale);
+      cakeFontSize = Math.max(6.2, Math.min(13.5, (stageWidth * 0.86) / 31, cakeMaxH / (CAKE_LINES.length * 1.18)));
+      const stageTotalH = 132 * titleScale + CAKE_LINES.length * cakeFontSize * 1.18;
+      stageTop = (vh - stageTotalH) * 0.46;
     } else {
-      // Mobile / portrait fallback: balanced stacked stage on top, full-width portrait below.
-      stageLeft = 12;
-      stageRight = vw - 12;
+      // Mobile / portrait layout: center the entire stack (Title + Cake + active Portrait) horizontally & vertically.
+      stageWidth = Math.max(220, vw - 24);
       stageCenterX = vw * 0.5;
-      stageWidth = Math.max(200, stageRight - stageLeft);
-      stageTop = Math.max(16, vh * 0.035);
-      stageMaxH = Math.min(vh * 0.36, 300);
+      const stageMaxH = Math.min(vh * 0.36, 290);
+      titleScale = Math.max(0.42, Math.min(1.05, Math.min(stageWidth / 420, stageMaxH / 325)));
+      const cakeMaxH = Math.max(78, stageMaxH - 134 * titleScale);
+      cakeFontSize = Math.max(5.8, Math.min(12.2, (stageWidth * 0.88) / 31, cakeMaxH / (CAKE_LINES.length * 1.18)));
+      const actualStageH = 132 * titleScale + CAKE_LINES.length * cakeFontSize * 1.18;
 
-      const portraitTop = stageTop + stageMaxH + 12;
-      const maxH = Math.max(160, vh - portraitTop - 10);
-      const maxW = vw * 0.96;
-      const cellSize = Math.min(maxW / COLS, maxH / ROWS);
+      const gapBetween = Math.max(14, Math.min(26, vh * 0.025));
+      const maxPortH = Math.max(160, vh - actualStageH - gapBetween - 28);
+      const maxPortW = vw * 0.90;
+      cellSize = Math.min(maxPortW / activeCols, maxPortH / activeRows);
       pBoxW = cellSize * COLS;
       pBoxH = cellSize * ROWS;
-      pOriginX = (vw - pBoxW) * 0.5;
-      pOriginY = portraitTop + (maxH - pBoxH) * 0.42;
+
+      const activeW = activeCols * cellSize;
+      const activeH = activeRows * cellSize;
+      const totalStackH = actualStageH + gapBetween + activeH;
+      const topMargin = Math.max(14, (vh - totalStackH) * 0.5);
+
+      stageTop = topMargin;
+      pOriginX = (vw - activeW) * 0.5 - activeMinCol * cellSize;
+      pOriginY = topMargin + actualStageH + gapBetween - activeMinRow * cellSize;
     }
 
-    const cellSize = pBoxW / COLS;
     const eyeMidX = pOriginX + faceCenterCol * cellSize;
     const eyeMidY = pOriginY + (EYES.left.cy + EYES.right.cy) * 0.5 * cellSize;
 
@@ -208,17 +282,20 @@
       pOriginY,
       eyeMidX,
       eyeMidY,
-      stageLeft,
-      stageRight,
       stageCenterX,
       stageWidth,
       stageTop,
-      stageMaxH,
+      titleScale,
+      cakeFontSize,
       fontSize,
     };
   }
 
   window.addEventListener('resize', computeLayout);
+  window.addEventListener('orientationchange', computeLayout);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', computeLayout);
+  }
   computeLayout();
 
   // Interactive pointer + spring gaze + organic blink state.
@@ -268,7 +345,9 @@
           earWindVel += Math.max(-0.22, Math.min(0.22, dx * 0.0022));
         }
       }
-      const cakeY = layout.isWide ? vh * 0.56 : layout.stageTop + layout.stageMaxH * 0.65;
+      const cakeY = layout.isWide
+        ? vh * 0.56
+        : layout.stageTop + 132 * layout.titleScale + 6 * layout.cakeFontSize * 1.18;
       if (Math.hypot(pointer.x - layout.stageCenterX, pointer.y - cakeY) < 170) {
         flameWindVel += Math.max(-0.9, Math.min(0.9, dx * 0.012));
       }
@@ -348,46 +427,6 @@
     return val;
   }
 
-  // Monochrome ASCII Birthday Cake specification (5 candles with waving original-color flames).
-  const CAKE_LINES = [
-    '          ||     ||     ||     ||     ||          ',
-    '          ||     ||     ||     ||     ||          ',
-    '        .-""-----""-----""-----""-----""-.        ',
-    '        |~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*|        ',
-    '        |  N  i  d  h  i  N  i  d  h  i  |        ',
-    '      .-+--------------------------------+-.      ',
-    '      |~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*~*|      ',
-    '      |  .:*~*:._.:*~*:._.:*~*:._.:*~*:.   |      ',
-    '      |    N  i  d  h  i  N  i  d  h  i    |      ',
-    '   .--+------------------------------------+--.   ',
-    '   |==========================================|   ',
-    '   `------------------------------------------\'   ',
-  ];
-  // True character-center column positions of the 5 `||` candles (indices 10-11, 17-18, 24-25, 31-32, 38-39).
-  const CANDLE_COLS = [11.0, 18.0, 25.0, 32.0, 39.0];
-
-  // Precompute per-character top-down falling timing for every ASCII character in the cake.
-  const cakeCells = [];
-  for (let row = 0; row < CAKE_LINES.length; row++) {
-    const line = CAKE_LINES[row];
-    for (let col = 0; col < line.length; col++) {
-      const ch = line[col];
-      if (ch === ' ') continue;
-      const h1 = hash2D(col + 300, row + 700);
-      const h2 = hash2D(col + 511, row + 217);
-      const rowWave = ((CAKE_LINES.length - row) / CAKE_LINES.length) * 0.38;
-      cakeCells.push({
-        row,
-        col,
-        ch,
-        startY: -(20 + h2 * 160 + (CAKE_LINES.length - row) * 6),
-        delay: hash2D(col, 41) * 0.32 + rowWave + h1 * 0.25,
-        duration: 1.05 + h2 * 0.45 + (row / CAKE_LINES.length) * 0.35,
-        seed: h1,
-      });
-    }
-  }
-
   function drawWavingCandleFlame(x, y, scale, t, idx, windOffset) {
     // Authentic original candle flame palette: blue base, white-gold core, amber body, orange tip.
     const wave1 = Math.sin(t * 5.2 + idx * 1.37);
@@ -458,8 +497,7 @@
 
   function drawBirthdayStage(t, dt) {
     const cx = layout.stageCenterX;
-    const sw = layout.stageWidth;
-    const titleScale = Math.max(0.42, Math.min(1.18, Math.min(sw / 420, layout.stageMaxH / 340)));
+    const titleScale = layout.titleScale;
     const baseY = layout.stageTop + 20 * titleScale;
 
     ctx.save();
@@ -495,10 +533,7 @@
     }
 
     // Monochrome ASCII Birthday Cake: every character falls down from the top and arranges into the cake.
-    const cakeMaxH = Math.max(90, layout.stageTop + layout.stageMaxH - (baseY + 114 * titleScale));
-    const maxFontByW = (sw * 0.86) / 31;
-    const maxFontByH = cakeMaxH / (CAKE_LINES.length * 1.18);
-    const cakeFontSize = Math.max(6.2, Math.min(13.5, maxFontByW, maxFontByH));
+    const cakeFontSize = layout.cakeFontSize;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     ctx.font = `600 ${cakeFontSize}px "Consolas", "Courier New", monospace`;
@@ -506,7 +541,7 @@
     const lineStep = cakeFontSize * 1.18;
     const cakeWidth = 50 * charStep;
     const cakeLeft = cx - cakeWidth * 0.5;
-    const cakeTop = baseY + 118 * titleScale;
+    const cakeTop = layout.stageTop + 132 * titleScale;
 
     for (let i = 0; i < cakeCells.length; i++) {
       const cell = cakeCells[i];
